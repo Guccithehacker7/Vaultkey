@@ -90,10 +90,27 @@ Then open: `http://127.0.0.1:5000`
 
 - `POST /api/auth/register` — register a new user
 - `POST /api/auth/login` — login with email/password or certificate PEM
+- `POST /api/auth/certificate/challenge` — request a nonce for certificate challenge-response login
+- `POST /api/auth/certificate/verify` — verify a signed nonce with the client-side private key
 - `POST /api/auth/logout` — revoke JWT
 - `GET /api/auth/me` — current user profile
 - `POST /api/documents/sign` — sign a document hash
 - `POST /api/documents/verify` — verify document signature
+
+## Certificate Challenge-Response Authentication
+
+- The server issues a fresh nonce for each certificate login attempt.
+- The client signs the nonce locally with the private key and returns the signature.
+- The nonce prevents replay attacks and the private key stays client-side.
+- Revoked certificates are blocked during login, document signing, and document verification.
+
+To run the certificate login helper:
+
+```bash
+python tools/cert_login_client.py
+```
+
+Video demo link can stay as [To be added].
 
 ## Important Notes
 

@@ -12,7 +12,7 @@ from app.crypto import (
     validate_certificate,
     verify_signature,
 )
-from app.models import Certificate, DocumentSignature, StoredDocument
+from app.models import Certificate, CertificateStatus, DocumentSignature, StoredDocument
 from app.routes.auth import token_required
 from app.utils.audit_logger import log_audit
 
@@ -43,6 +43,15 @@ def sign_document():
             file_bytes = base64.b64decode(file_content_b64)
         except Exception:
             return jsonify({"message": "Invalid file_content_base64"}), 400
+
+    active_certificate = (
+        Certificate.query
+        .filter_by(user_id=user.id, status=CertificateStatus.ACTIVE)
+        .order_by(Certificate.expiry_date.desc())
+        .first()
+    )
+    if not active_certificate:
+        return jsonify({"message": "No active certificate available for signing"}), 403
 
     private_key_path = current_app.config["PRIVATE_KEY_STORAGE_PATH"].format(user_id=user.id)
     passphrase = current_app.config["PRIVATE_KEY_PASSPHRASE"].encode("utf-8")
@@ -142,9 +151,14 @@ def verify_document():
     except Exception as exc:
         return jsonify({"message": f"Certificate validation failed: {exc}"}), 400
 
+    certificate_record = Certificate.query.filter_by(serial_number=str(certificate.serial_number)).first()
+    if not certificate_record:
+        return jsonify({"message": "Certificate is not registered"}), 401
+    if certificate_record.status != CertificateStatus.ACTIVE:
+        return jsonify({"message": "Certificate has been revoked and cannot be trusted"}), 401
+
     signature = base64.b64decode(signature_b64)
     valid = verify_signature(certificate.public_key(), signature, document_hash.encode("utf-8"))
-    certificate_record = Certificate.query.filter_by(serial_number=str(certificate.serial_number)).first()
 
     log_audit(
         action="DOCUMENT_VERIFY",

@@ -55,11 +55,12 @@ class User(db.Model):
     role         = db.Column(db.String(32),  nullable=False, default="user")
     created_at   = db.Column(db.DateTime(timezone=True), nullable=False, default=utcnow)
 
-    certificates       = db.relationship("Certificate",      back_populates="user", cascade="all, delete-orphan", lazy="select")
-    vault_entries      = db.relationship("VaultEntry",       back_populates="user", cascade="all, delete-orphan", lazy="select")
-    document_signatures = db.relationship("DocumentSignature", back_populates="user", cascade="all, delete-orphan", lazy="select")
-    stored_documents    = db.relationship("StoredDocument",   back_populates="user", cascade="all, delete-orphan", lazy="select")
-    audit_logs         = db.relationship("AuditLog",         back_populates="user", cascade="all, delete-orphan", lazy="select")
+    certificates                = db.relationship("Certificate",                back_populates="user", cascade="all, delete-orphan", lazy="select")
+    certificate_login_challenges = db.relationship("CertificateLoginChallenge", back_populates="user", cascade="all, delete-orphan", lazy="select")
+    vault_entries               = db.relationship("VaultEntry",                 back_populates="user", cascade="all, delete-orphan", lazy="select")
+    document_signatures         = db.relationship("DocumentSignature",         back_populates="user", cascade="all, delete-orphan", lazy="select")
+    stored_documents            = db.relationship("StoredDocument",            back_populates="user", cascade="all, delete-orphan", lazy="select")
+    audit_logs                  = db.relationship("AuditLog",                  back_populates="user", cascade="all, delete-orphan", lazy="select")
 
     def __repr__(self):
         return f"<User {self.username} role={self.role}>"
@@ -84,6 +85,22 @@ class Certificate(db.Model):
 
     def __repr__(self):
         return f"<Certificate serial={self.serial_number} status={self.status.value}>"
+
+
+class CertificateLoginChallenge(db.Model):
+    __tablename__ = "certificate_login_challenge"
+
+    id         = db.Column(GUID(), primary_key=True, default=uuid.uuid4)
+    user_id    = db.Column(GUID(), db.ForeignKey("user.id"), nullable=False)
+    nonce      = db.Column(db.String(128), nullable=False, unique=True, index=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utcnow)
+    expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    used       = db.Column(db.Boolean, nullable=False, default=False)
+
+    user = db.relationship("User", back_populates="certificate_login_challenges")
+
+    def __repr__(self):
+        return f"<CertificateLoginChallenge user={self.user_id} used={self.used}>"
 
 
 class VaultEntry(db.Model):

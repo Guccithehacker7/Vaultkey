@@ -1,3 +1,5 @@
+import base64
+import secrets
 import uuid as _uuid
 import jwt
 from datetime import datetime, timedelta, timezone
@@ -15,10 +17,12 @@ from app.crypto import (
     initialize_root_ca,
     issue_user_certificate,
     validate_certificate,
+    verify_signature,
 )
 from app.models import (
     AuditLog,
     Certificate,
+    CertificateLoginChallenge,
     CertificateStatus,
     DocumentSignature,
     RevokedToken,
@@ -39,6 +43,14 @@ def _cert_expiry(certificate):
         return certificate.not_valid_after_utc
     except AttributeError:
         return certificate.not_valid_after.replace(tzinfo=timezone.utc)
+
+
+def _ensure_aware(dt: datetime | None) -> datetime | None:
+    if not dt:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _jwt_payload(user: User) -> dict:
@@ -121,6 +133,15 @@ def _store_user_private_key(private_key, user_id: str) -> str:
     return str(storage_path)
 
 
+def _find_user_by_identifier(identifier: str):
+    value = (identifier or "").strip()
+    if not value:
+        return None
+    if "@" in value:
+        return User.query.filter_by(email=value.lower()).first()
+    return User.query.filter_by(username=value).first()
+
+
 # ── Register ─────────────────────────────────────────────────────────────────
 
 @auth_bp.route("/api/auth/register", methods=["POST"])
@@ -182,6 +203,111 @@ def register():
             format=serialization.PublicFormat.SubjectPublicKeyInfo,
         ).decode("utf-8"),
     }), 201
+
+
+# ── Certificate challenge-response login ───────────────────────────────────
+
+@auth_bp.route("/api/auth/certificate/challenge", methods=["POST"])
+def certificate_challenge():
+    data = request.get_json(force=True)
+    identifier = (
+        data.get("username_or_email")
+        or data.get("username")
+        or data.get("email")
+        or ""
+    ).strip()
+
+    if not identifier:
+        return jsonify({"message": "username_or_email is required"}), 400
+
+    user = _find_user_by_identifier(identifier)
+    if not user:
+        return jsonify({"message": "User not found"}), 404
+
+    nonce = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    challenge = CertificateLoginChallenge(
+        user_id=user.id,
+        nonce=nonce,
+        created_at=datetime.now(timezone.utc),
+        expires_at=expires_at,
+        used=False,
+    )
+    db.session.add(challenge)
+    db.session.commit()
+
+    return jsonify({"nonce": nonce, "expires_at": expires_at.isoformat()}), 200
+
+
+@auth_bp.route("/api/auth/certificate/verify", methods=["POST"])
+def certificate_verify():
+    data = request.get_json(force=True)
+    identifier = (
+        data.get("username_or_email")
+        or data.get("username")
+        or data.get("email")
+        or ""
+    ).strip()
+    certificate_pem = (data.get("certificate_pem") or "").strip()
+    nonce = (data.get("nonce") or "").strip()
+    signature_b64 = (data.get("signature") or "").strip()
+
+    if not identifier or not certificate_pem or not nonce or not signature_b64:
+        return jsonify({"message": "username_or_email, certificate_pem, nonce, and signature are required"}), 400
+
+    user = _find_user_by_identifier(identifier)
+    if not user:
+        return jsonify({"message": "User not found"}), 404
+
+    try:
+        signature = base64.b64decode(signature_b64, validate=True)
+    except Exception:
+        return jsonify({"message": "Signature must be base64 encoded"}), 400
+
+    challenge = (
+        CertificateLoginChallenge.query
+        .filter_by(user_id=user.id, nonce=nonce)
+        .order_by(CertificateLoginChallenge.created_at.desc())
+        .first()
+    )
+    if not challenge:
+        return jsonify({"message": "Invalid challenge nonce"}), 401
+    if challenge.used:
+        return jsonify({"message": "Challenge nonce has already been used"}), 401
+    if _ensure_aware(challenge.expires_at) <= datetime.now(timezone.utc):
+        return jsonify({"message": "Challenge nonce has expired"}), 401
+
+    try:
+        _, root_ca_certificate = initialize_root_ca(
+            current_app.config["CA_KEY_PATH"], current_app.config["CA_CERT_PATH"]
+        )
+        certificate = validate_certificate(certificate_pem.encode("utf-8"), root_ca_certificate)
+    except ValueError as exc:
+        log_audit(action="LOGIN_FAILURE", status="FAILURE", user_id=user.id, ip_address=_get_client_ip())
+        return jsonify({"message": str(exc)}), 401
+
+    cert_record = Certificate.query.filter_by(serial_number=str(certificate.serial_number)).first()
+    if not cert_record:
+        log_audit(action="LOGIN_FAILURE", status="FAILURE", user_id=user.id, ip_address=_get_client_ip())
+        return jsonify({"message": "Certificate is not registered"}), 401
+    if cert_record.status != CertificateStatus.ACTIVE:
+        log_audit(action="LOGIN_FAILURE", status="FAILURE", user_id=user.id, ip_address=_get_client_ip())
+        return jsonify({"message": "Certificate has been revoked and cannot be trusted"}), 401
+    if cert_record.user_id != user.id:
+        log_audit(action="LOGIN_FAILURE", status="FAILURE", user_id=user.id, ip_address=_get_client_ip())
+        return jsonify({"message": "Certificate does not belong to this user"}), 401
+
+    if not verify_signature(certificate.public_key(), signature, nonce.encode("utf-8")):
+        log_audit(action="LOGIN_FAILURE", status="FAILURE", user_id=user.id, ip_address=_get_client_ip())
+        return jsonify({"message": "Signature verification failed"}), 401
+
+    challenge.used = True
+    db.session.add(challenge)
+    db.session.commit()
+
+    token = generate_token(user)
+    log_audit(action="LOGIN_SUCCESS", status="SUCCESS", user_id=user.id, ip_address=_get_client_ip())
+    return jsonify({"access_token": token}), 200
 
 
 # ── Login ─────────────────────────────────────────────────────────────────────
